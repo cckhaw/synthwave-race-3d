@@ -11,6 +11,7 @@
     "prune-deployments": "node scripts/prune-deployments.mjs"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "three": "^0.170.0"
   },
   "devDependencies": {

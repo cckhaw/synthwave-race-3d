@@ -5,11 +5,12 @@
 //   POST /api/leaderboard { world, name, score, place, token }
 //                                             -> { rank, entries }
 //
-// Scores live in one Redis sorted set per world, reached over the Upstash
-// REST API. Needs KV_REST_API_URL + KV_REST_API_TOKEN (set by the Vercel
-// Upstash integration) or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN.
+// Scores live in a Neon Postgres table, reached over Neon's serverless HTTP
+// driver. Needs DATABASE_URL (set by the Vercel Neon integration). Tables are
+// created on first use.
 
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { neon } from '@neondatabase/serverless';
 
 const WORLDS = ['sky', 'country', 'snow', 'circuit'];
 const TOP = 5; // rows returned to the game
@@ -31,24 +32,27 @@ const json = (body, status = 200, headers = {}) =>
   });
 
 function config() {
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  return url && token ? { url: url.replace(/\/$/, ''), token } : null;
+  const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+  return url ? { url, sql: neon(url) } : null;
 }
 
-/** Run Redis commands in one round trip; returns their results in order. */
-async function redis({ url, token }, commands) {
-  const res = await fetch(`${url}/pipeline`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(commands),
-  });
-  if (!res.ok) throw new Error(`redis ${res.status}`);
-  const results = await res.json();
-  const failed = results.find((r) => r.error);
-  if (failed) throw new Error(`redis: ${failed.error}`);
-  return results.map((r) => r.result);
+let schemaReady;
+/** Create tables once per instance. `guards` holds rate-limit counters and used race tokens. */
+function ensureSchema({ sql }) {
+  schemaReady ??= sql.transaction([
+    sql`CREATE TABLE IF NOT EXISTS scores (
+      id bigserial PRIMARY KEY, world text NOT NULL, name text NOT NULL,
+      place smallint NOT NULL, score integer NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
+    sql`CREATE INDEX IF NOT EXISTS scores_world_score ON scores (world, score DESC, id)`,
+    sql`CREATE TABLE IF NOT EXISTS guards (key text PRIMARY KEY, n integer NOT NULL DEFAULT 1, expires_at timestamptz NOT NULL)`,
+  ]).catch((e) => { schemaReady = undefined; throw e; });
+  return schemaReady;
 }
+
+const topScores = ({ sql }, world) =>
+  sql`SELECT name, score, place FROM scores WHERE world = ${world} ORDER BY score DESC, id LIMIT ${TOP}`.then((rows) =>
+    rows.map((r) => ({ name: r.name, score: r.score, place: r.place })),
+  );
 
 function cleanName(name) {
   const cleaned = String(name ?? '')
@@ -62,7 +66,7 @@ function cleanName(name) {
 // Race tokens: "<issued ms>.<world>.<hmac>". Signed with a key derived from
 // the database credential, so no extra secret has to be configured.
 const sign = (cfg, payload) =>
-  createHmac('sha256', `synthwave-racer-3d:${cfg.token}`).update(payload).digest('hex').slice(0, 40);
+  createHmac('sha256', `synthwave-racer-3d:${cfg.url}`).update(payload).digest('hex').slice(0, 40);
 
 function issueToken(cfg, world) {
   const payload = `${Date.now()}.${world}`;
@@ -80,19 +84,6 @@ function tokenAge(cfg, token, world) {
   return Number.isFinite(age) && age >= 0 && age <= MAX_RUN_SECONDS ? age : null;
 }
 
-// Sorted-set members are "<name>|<place>|<nonce>" so equal names stay distinct.
-function parseEntries(flat) {
-  const entries = [];
-  for (let i = 0; i < flat.length; i += 2) {
-    const [name, place] = String(flat[i]).split('|');
-    entries.push({ name, score: Number(flat[i + 1]), place: Number(place) || null });
-  }
-  return entries;
-}
-
-const boardKey = (world) => `lb:${world}`;
-const topCommand = (world) => ['ZRANGE', boardKey(world), 0, TOP - 1, 'REV', 'WITHSCORES'];
-
 export async function GET(request) {
   const cfg = config();
   if (!cfg) return json({ error: 'not_configured' }, 503);
@@ -103,9 +94,9 @@ export async function GET(request) {
   if (params.has('start')) return json({ token: issueToken(cfg, world) });
 
   try {
-    const [flat] = await redis(cfg, [topCommand(world)]);
+    await ensureSchema(cfg);
     // Let the CDN absorb repeat reads for a few seconds.
-    return json({ entries: parseEntries(flat) }, 200, { 'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=30' });
+    return json({ entries: await topScores(cfg, world) }, 200, { 'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=30' });
   } catch {
     return json({ error: 'unavailable' }, 502);
   }
@@ -138,25 +129,28 @@ export async function POST(request) {
   const ip = (request.headers.get('x-forwarded-for') || 'unknown').split(',')[0].trim();
   const rateKey = `rl:${ip}:${Math.floor(Date.now() / 60000)}`;
   const usedKey = `used:${String(body.token).split('.').pop()}`;
-  const member = `${cleanName(body.name)}|${place}|${randomBytes(4).toString('hex')}`;
+  const { sql } = cfg;
 
   try {
+    await ensureSchema(cfg);
     // Rate limit and single-use check first; only then write the score.
-    const [hits, , fresh] = await redis(cfg, [
-      ['INCR', rateKey],
-      ['EXPIRE', rateKey, 90],
-      ['SET', usedKey, 1, 'NX', 'EX', MAX_RUN_SECONDS],
+    const [[{ n }], used] = await sql.transaction([
+      sql`INSERT INTO guards (key, expires_at) VALUES (${rateKey}, now() + interval '90 seconds')
+          ON CONFLICT (key) DO UPDATE SET n = guards.n + 1 RETURNING n`,
+      sql`INSERT INTO guards (key, expires_at) VALUES (${usedKey}, now() + interval '6 hours')
+          ON CONFLICT (key) DO NOTHING RETURNING key`,
     ]);
-    if (hits > POSTS_PER_MINUTE) return json({ error: 'rate_limited' }, 429);
-    if (fresh !== 'OK') return json({ error: 'token_used' }, 409);
+    if (n > POSTS_PER_MINUTE) return json({ error: 'rate_limited' }, 429);
+    if (!used.length) return json({ error: 'token_used' }, 409);
 
-    const [, , rank, flat] = await redis(cfg, [
-      ['ZADD', boardKey(world), score, member],
-      ['ZREMRANGEBYRANK', boardKey(world), 0, -(KEEP + 1)],
-      ['ZREVRANK', boardKey(world), member],
-      topCommand(world),
+    const [[{ rank }]] = await sql.transaction([
+      sql`WITH ins AS (INSERT INTO scores (world, name, place, score) VALUES (${world}, ${cleanName(body.name)}, ${place}, ${score}) RETURNING id)
+          SELECT (SELECT count(*) FROM scores WHERE world = ${world} AND score > ${score})::int + 1 AS rank`,
+      sql`DELETE FROM scores WHERE world = ${world} AND id NOT IN
+          (SELECT id FROM scores WHERE world = ${world} ORDER BY score DESC, id LIMIT ${KEEP})`,
+      sql`DELETE FROM guards WHERE expires_at < now()`,
     ]);
-    return json({ rank: rank === null ? null : rank + 1, entries: parseEntries(flat) });
+    return json({ rank: rank > KEEP ? null : rank, entries: await topScores(cfg, world) });
   } catch {
     return json({ error: 'unavailable' }, 502);
   }
