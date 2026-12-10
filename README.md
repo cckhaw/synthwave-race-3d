@@ -54,11 +54,10 @@ Vercel **production** and then deletes every older deployment
 
 ### Global leaderboard
 
-`api/leaderboard.js` is a Vercel Function that keeps one Redis sorted set per world,
-reached over the Upstash REST API. It needs a Redis store connected to the Vercel
-project (Storage → Upstash for Redis), which provides `KV_REST_API_URL` and
-`KV_REST_API_TOKEN`. Without them the API answers 503 and the game shows the
-per-device board instead.
+`api/leaderboard.js` is a Vercel Function that keeps scores in a Neon Postgres table
+(created on first request). It needs a Neon database connected to the Vercel project
+(Storage → Neon), which provides `DATABASE_URL`. Without it the API answers 503 and
+the game shows the per-device board instead.
 
 Scores are computed in the browser, so the API only limits abuse: a signed, single-use
 race token issued at the start of each run, a cap on points per real second elapsed,
